@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { NO_SPEND, calibrate, details, forecast, lasting, fraction, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendTurn, takePeers, turnPoint, usedIn, workHours } from './register'
+import { NO_SPEND, calibrate, details, forecast, lasting, fraction, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendCost, spendTurn, takePeers, turnPoint, usedIn, weekStart, workHours } from './register'
 
 const MINUTE = 60_000
 const EMPTY = { type: 'Box' } as const
@@ -830,4 +830,33 @@ test('weighing the week again gives its hours the points the readings say', () =
   const weighed = calibrate(held, { seven_day: window }, local(19, 9))
   expect(weighed.hours?.map(h => h.points)).toEqual([undefined, 11])
   expect(weighed.pointsSince).toBe(local(16, 17))
+})
+
+test('the week so far is a row of its own, from when the weekly window began', () => {
+  const at = local(19, 20)
+  const window = { samples: [{ t: at, used: 30 }], resetsAt: new Date(local(23, 21)).toISOString() }
+  const from = weekStart(window)
+  expect(from).toBe(local(16, 21))
+  expect(ranges(at, undefined, from).at(-1)).toEqual({ label: 'sem', title: 'Esta semana', from: local(16, 21), to: at })
+  // No reset on record: no week to count.
+  expect(ranges(at, undefined, weekStart({ samples: [] })).some(range => range.label === 'sem')).toBe(false)
+})
+
+test('the week counts every machine\'s hours since it began, tokens and dollars', () => {
+  const at = local(19, 20)
+  const window = { samples: [{ t: at, used: 30 }], resetsAt: new Date(local(23, 21)).toISOString() }
+  // Before the week: not counted. In it: 2 000 tokens and $3 here, 1 000 and $1 at home.
+  let held = spendTurn({ ...NO_SPEND, perPoint: { seven_day: 1000 } }, local(16, 18), usage(5000))
+  held = spendTurn(held, local(17, 10), usage(2000))
+  held = spendCost(held, local(17, 10), 3)
+  const home = { own: 0, events: [], hours: [{ t: local(18, 9), weight: 1000, tokens: 1000, usd: 1 }] }
+  held = { ...held, peers: { home } }
+
+  expect(details('seven_day', window, at, held, undefined, weekStart(window))).toContain('sem 30% · 3k · $4.00')
+  // The 5-hour window has no share of a week.
+  expect(details('five_hour', window, at, held, undefined, weekStart(window))).toContain('sem – · 3k · $4.00')
+
+  // An hour from before its tokens were kept: at least what is shown.
+  const old = { ...held, hours: [...(held.hours ?? []), { t: local(18, 15), weight: 700 }] }
+  expect(details('seven_day', window, at, old, undefined, weekStart(window))).toContain('sem 30% · ≥3k · ≥$4.00')
 })

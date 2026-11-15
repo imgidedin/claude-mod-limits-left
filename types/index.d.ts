@@ -39,7 +39,9 @@ export type Spend = {
 // The weight of one hour's turns, and the points of the weekly window it took, as the weight of
 // a point stood when it was spent. A point's weight moves (another model, another limit), so the
 // weight alone, read by today's point, says nothing of an hour of last week.
-export type Hourly = { t: number; weight: number; points?: number }
+// The tokens and dollars of the hour too, for the week's row: absent on hours from before they
+// were kept.
+export type Hourly = { t: number; weight: number; points?: number; tokens?: number; usd?: number }
 
 // Another machine: the weight of its own turns, its last day of them, its hours, and since
 // when it counted those and their points.

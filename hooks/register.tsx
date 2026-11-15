@@ -39,8 +39,10 @@ const clock = (minutes: number): string => {
 export type Range = { label: string; title: string; from: number; to: number }
 
 // The last 15 minutes, 30 minutes and hour; the working day, today's once it began and
-// yesterday's before; and the last 24 hours. Local time, as the person reads a clock.
-export const ranges = (at: number, work: WorkHours = DEFAULT_WORK): Range[] => {
+// yesterday's before; the last 24 hours; and the weekly window so far, from when it began, where
+// a reading says when it resets. Local time, as the person reads a clock.
+export const WEEK_LABEL = 'sem'
+export const ranges = (at: number, work: WorkHours = DEFAULT_WORK, weekFrom?: number): Range[] => {
   const midnight = new Date(at)
   midnight.setHours(0, 0, 0, 0)
   const startToday = new Date(midnight).setMinutes(work.start)
@@ -55,7 +57,15 @@ export const ranges = (at: number, work: WorkHours = DEFAULT_WORK): Range[] => {
     ...SPANS.map(({ label, title, ms }) => ({ label, title, from: at - ms, to: at })),
     { label: hours, title: `${isToday ? 'Hoje' : 'Ontem'}, ${hours}`, from, to },
     { label: '24h', title: 'Últimas 24 horas', from: at - DAY, to: at },
+    ...(weekFrom === undefined || weekFrom >= at ? [] : [{ label: WEEK_LABEL, title: 'Esta semana', from: weekFrom, to: at }]),
   ]
+}
+
+// When the weekly window began: a week before it resets.
+export const weekStart = (window: LimitWindow | undefined): number | undefined => {
+  const reset = window?.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt)
+
+  return Number.isNaN(reset) ? undefined : reset - 7 * DAY
 }
 
 // The shortest stretch of history a pace is estimated from.
@@ -234,7 +244,7 @@ export const spendTurn = (held: Spend, t: number, usage: ModelUsage): Spend => {
   const events = addSpent(held.events, { t, tokens, weight })
   const total = held.total + weight
   const weekPoint = held.perPoint.seven_day
-  const hours = addHourly(held.hours ?? [], t, weight, weekPoint)
+  const hours = addHourly(held.hours ?? [], t, { weight, tokens }, weekPoint)
   const pointsSince = held.pointsSince ?? (weekPoint === undefined ? undefined : t)
 
   return {
@@ -255,15 +265,31 @@ const PROFILE_DAYS = 28
 const hourOf = (t: number): number => Math.floor(t / HOUR) * HOUR
 
 // The turn's points go on its hour by the weight a weekly point takes now; before any is known
-// the hour carries weight alone, and the forecast does not learn from it.
-const addHourly = (hours: readonly Hourly[], t: number, weight: number, perPoint?: number): Hourly[] => {
+// the hour carries weight alone, and the forecast does not learn from it. Its tokens and dollars
+// go on too, but on an hour that spent before they were kept the tokens stay unknown: a count
+// of part of the hour would pass for the whole of it.
+const addHourly = (
+  hours: readonly Hourly[],
+  t: number,
+  spent: { weight: number; tokens?: number; usd?: number },
+  perPoint?: number,
+): Hourly[] => {
   const hour = hourOf(t)
   const kept = hours.filter(h => h.t > t - PROFILE_DAYS * DAY)
   const last = kept.at(-1)
-  const points = perPoint === undefined || perPoint <= 0 ? undefined : weight / perPoint
+  const points = perPoint === undefined || perPoint <= 0 ? undefined : spent.weight / perPoint
   const into = last !== undefined && last.t === hour ? last : undefined
   const sum = into?.points === undefined ? points : points === undefined ? into.points : into.points + points
-  const entry: Hourly = { t: hour, weight: (into?.weight ?? 0) + weight, ...(sum === undefined ? {} : { points: sum }) }
+  const isUncounted = into !== undefined && into.tokens === undefined && into.weight > 0
+  const tokens = isUncounted ? undefined : (into?.tokens ?? 0) + (spent.tokens ?? 0)
+  const usd = (into?.usd ?? 0) + (spent.usd ?? 0)
+  const entry: Hourly = {
+    t: hour,
+    weight: (into?.weight ?? 0) + spent.weight,
+    ...(sum === undefined ? {} : { points: sum }),
+    ...(tokens === undefined ? {} : { tokens }),
+    ...(usd > 0 ? { usd } : {}),
+  }
 
   return into === undefined ? [...kept, entry] : [...kept.slice(0, -1), entry]
 }
@@ -384,7 +410,9 @@ const addSpent = (events: readonly Spent[], entry: Spent): Spent[] => {
 
 // What a session's ledger grew by goes on the minute it was measured in, beside the tokens.
 export const spendCost = (held: Spend, t: number, usd: number): Spend =>
-  usd <= 0 ? held : { ...held, events: addSpent(held.events, { t, tokens: 0, weight: 0, usd }) }
+  usd <= 0
+    ? held
+    : { ...held, events: addSpent(held.events, { t, tokens: 0, weight: 0, usd }), hours: addHourly(held.hours ?? [], t, { weight: 0, usd }) }
 
 // What the other machines did since the last sync goes on the count as this machine's turns
 // do; a machine seen for the first time adds its last day to the spans and nothing to the total.
@@ -539,6 +567,22 @@ const spentBetween = (held: Spend, from: number, to: number): { tokens: number; 
       { tokens: 0, weight: 0, usd: 0 },
     )
 
+// What every machine's hours took from the hour `from` falls in up to `to`, for a stretch longer
+// than the day the turns are kept a minute apart. `isPartial` where an hour that spent is from
+// before its tokens were kept: the tokens and dollars are then at least what is shown.
+const spentHoursBetween = (held: Spend, from: number, to: number): { tokens: number; weight: number; usd: number; isPartial: boolean } =>
+  [...(held.hours ?? []), ...Object.values(held.peers ?? {}).flatMap(peer => peer.hours ?? [])]
+    .filter(h => h.t >= hourOf(from) && h.t < to)
+    .reduce(
+      (sum, h) => ({
+        tokens: sum.tokens + (h.tokens ?? 0),
+        weight: sum.weight + h.weight,
+        usd: sum.usd + (h.usd ?? 0),
+        isPartial: sum.isPartial || (h.tokens === undefined && h.weight > 0),
+      }),
+      { tokens: 0, weight: 0, usd: 0, isPartial: false },
+    )
+
 // Dollars as the status line writes them: cents below a hundred, whole dollars above.
 const dollars = (usd: number): string => (usd < 100 ? `$${usd.toFixed(2)}` : `$${Math.round(usd)}`)
 
@@ -658,40 +702,47 @@ const resetLine = (window: LimitWindow, at: number): string => {
 // tokens went and the whole-number reading did not move.
 export type Row = Range & { points: string; tokens?: string; cost?: string; figure: string }
 
-const spanFigures = (kind: string, window: LimitWindow, at: number, held: Spend, work?: WorkHours): Row[] => {
+const spanFigures = (kind: string, window: LimitWindow, at: number, held: Spend, work?: WorkHours, weekFrom?: number): Row[] => {
   const hasCost = allSpent(held).some(event => event.usd !== undefined)
 
-  return ranges(at, work).map(range => {
-    const { tokens, weight, usd } = spentBetween(held, range.from, range.to)
+  return ranges(at, work, weekFrom).map(range => {
+    const isWeek = range.label === WEEK_LABEL
+    // The week reaches past the day the turns are kept: its hours count it.
+    const { tokens, weight, usd, isPartial } = isWeek ? spentHoursBetween(held, range.from, range.to) : { ...spentBetween(held, range.from, range.to), isPartial: false }
     const perPoint = held.perPoint[kind]
     const used = range.to <= range.from ? 0 : usedBetween(window.samples, range.from, range.to)
     // The 5-hour window resets inside a working day or a day: no share of it there.
     const isBeyondWindow = kind === 'five_hour' && !SPANS.some(span => span.label === range.label)
     const points = isBeyondWindow
       ? '–'
-      : perPoint !== undefined
-        ? `~${round1(weight / perPoint)}%`
-        : used === undefined
-          ? '–'
-          : used === 0 && tokens > 0
-            ? '<1%'
-            : `${used}%`
+      : isWeek
+        ? // The weekly window's own reading is the week so far.
+          usedLabel(kind, window, held)
+        : perPoint !== undefined
+          ? `~${round1(weight / perPoint)}%`
+          : used === undefined
+            ? '–'
+            : used === 0 && tokens > 0
+              ? '<1%'
+              : `${used}%`
 
     // The tokens once a turn is on record, and the dollars once a ledger has reported any: none
-    // at all reads as a host that keeps none.
-    const counted = held.total === 0 ? undefined : compact(tokens)
-    const cost = hasCost ? dollars(usd) : undefined
+    // at all reads as a host that keeps none. `≥` where part of the week is from before the
+    // hours kept them.
+    const atLeast = isPartial ? '≥' : ''
+    const counted = held.total === 0 ? undefined : `${atLeast}${compact(tokens)}`
+    const cost = hasCost ? `${atLeast}${dollars(usd)}` : undefined
 
     return { ...range, points, tokens: counted, cost, figure: [points, counted, cost].filter(part => part !== undefined).join(' · ') }
   })
 }
 
 // One line of it all, for a reader that cannot see the card.
-export const details = (kind: string, window: LimitWindow, at: number, held: Spend = NO_SPEND, work?: WorkHours): string =>
+export const details = (kind: string, window: LimitWindow, at: number, held: Spend = NO_SPEND, work?: WorkHours, weekFrom?: number): string =>
   [
     `${TITLES[kind] ?? kind}: ${usedLabel(kind, window, held)} usado`,
     resetLine(window, at),
-    ...spanFigures(kind, window, at, held, work).map(row => `${row.label} ${row.figure}`),
+    ...spanFigures(kind, window, at, held, work, weekFrom).map(row => `${row.label} ${row.figure}`),
     forecast(kind, window, at, held),
   ]
     .filter(part => part !== '')
@@ -942,7 +993,9 @@ const drawCards = async ($: EngineInterface, e: RenderInput, work: WorkHours): P
   const columns = (e.props as { bodyColumns?: number }).bodyColumns ?? Number.POSITIVE_INFINITY
   const windowsWide = TITLE_CELLS + shown.length * WINDOW_CELLS + 4
   const isWide = windowsWide + TOKEN_CELLS + COST_CELLS + BESIDE_CELLS <= columns
-  const rowsOf = shown.map(({ kind, window }) => spanFigures(kind, window, at, held, work))
+  // Every column counts the same rows: the week is the weekly window's, whichever column it is.
+  const weekFrom = weekStart(shown.find(({ kind }) => kind === 'seven_day')?.window)
+  const rowsOf = shown.map(({ kind, window }) => spanFigures(kind, window, at, held, work, weekFrom))
   const shared = rowsOf[0] ?? []
   const hasTokens = isWide && shared.some(row => row.tokens !== undefined)
   const hasCost = isWide && shared.some(row => row.cost !== undefined)
@@ -989,7 +1042,7 @@ const drawCards = async ($: EngineInterface, e: RenderInput, work: WorkHours): P
         shared.map(row => row.title),
         hasTokens ? { tokens: shared.map(row => row.tokens ?? ''), ...(hasCost ? { cost: shared.map(row => row.cost ?? '') } : {}) } : undefined,
       )}
-      alt={shown.map(({ kind, window }) => details(kind, window, at, held, work)).join('. ')}
+      alt={shown.map(({ kind, window }) => details(kind, window, at, held, work, weekFrom)).join('. ')}
     />
   ) : (
     <Box key="table" flexDirection="column" borderStyle="round" paddingX={1}>
