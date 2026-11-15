@@ -9,10 +9,11 @@ const KINDS = ['five_hour', 'seven_day'] as const
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
+// The table names each row by its short label alone.
 const SPANS = [
-  { label: '15m', title: 'Últimos 15 min', ms: 15 * MINUTE },
-  { label: '30m', title: 'Últimos 30 min', ms: 30 * MINUTE },
-  { label: '1h', title: 'Última hora', ms: HOUR },
+  { label: '15m', title: '15m', ms: 15 * MINUTE },
+  { label: '30m', title: '30m', ms: 30 * MINUTE },
+  { label: '1h', title: '1h', ms: HOUR },
 ] as const
 
 // A working day, in minutes after local midnight.
@@ -41,7 +42,7 @@ export type Range = { label: string; title: string; from: number; to: number }
 // The last 15 minutes, 30 minutes and hour; the working day, today's once it began and
 // yesterday's before; the last 24 hours; and the weekly window so far, from when it began, where
 // a reading says when it resets. Local time, as the person reads a clock.
-export const WEEK_LABEL = 'sem'
+export const WEEK_LABEL = '7d'
 export const ranges = (at: number, work: WorkHours = DEFAULT_WORK, weekFrom?: number): Range[] => {
   const midnight = new Date(at)
   midnight.setHours(0, 0, 0, 0)
@@ -55,9 +56,9 @@ export const ranges = (at: number, work: WorkHours = DEFAULT_WORK, weekFrom?: nu
 
   return [
     ...SPANS.map(({ label, title, ms }) => ({ label, title, from: at - ms, to: at })),
-    { label: hours, title: `${isToday ? 'Hoje' : 'Ontem'}, ${hours}`, from, to },
-    { label: '24h', title: 'Últimas 24 horas', from: at - DAY, to: at },
-    ...(weekFrom === undefined || weekFrom >= at ? [] : [{ label: WEEK_LABEL, title: 'Esta semana', from: weekFrom, to: at }]),
+    { label: hours, title: hours, from, to },
+    { label: '24h', title: '24h', from: at - DAY, to: at },
+    ...(weekFrom === undefined || weekFrom >= at ? [] : [{ label: WEEK_LABEL, title: WEEK_LABEL, from: weekFrom, to: at }]),
   ]
 }
 
@@ -573,7 +574,7 @@ const spentBetween = (held: Spend, from: number, to: number): { tokens: number; 
 const spentHoursBetween = (held: Spend, from: number, to: number): { tokens: number; weight: number; usd: number; isPartial: boolean } =>
   [...(held.hours ?? []), ...Object.values(held.peers ?? {}).flatMap(peer => peer.hours ?? [])]
     .filter(h => h.t >= hourOf(from) && h.t < to)
-    .reduce(
+    .reduce<{ tokens: number; weight: number; usd: number; isPartial: boolean }>(
       (sum, h) => ({
         tokens: sum.tokens + (h.tokens ?? 0),
         weight: sum.weight + h.weight,
@@ -632,7 +633,7 @@ export const paceFigure = (kind: string, window: LimitWindow, at: number, held: 
   if (o.state === 'out') return { text: 'esgotado', tone: 'bad' }
   if (o.state === 'runsOut') return { text: `~${duration(o.inMs)}`, tone: 'bad' }
 
-  return { text: o.lastsMs === undefined ? '–' : `~${duration(o.lastsMs)}`, tone: 'good' }
+  return { text: o.state !== 'ok' || o.lastsMs === undefined ? '–' : `~${duration(o.lastsMs)}`, tone: 'good' }
 }
 
 // Beside the check: how long what is left would last at this pace; nothing where it is not known.
@@ -1246,13 +1247,16 @@ export const register: Register = (on, options) => {
     if (shown.length === 0) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
-    const modes = e.props.modes.join(' & ')
+    // What the engine and the mods beneath draw here (the session's mode labels among it) stays,
+    // and the figures go after it.
+    const beneath = await next(e)
     // The terminal draws the shades: the 5-hour window muted, the weekly one at full strength,
     // and red where one is over its pace.
     if (e.surface === 'terminal') {
       return (
-        <Text>
-          {modes === '' ? null : <Text dimColor>{`${modes}  `}</Text>}
+        <Box gap={2}>
+          {beneath}
+          <Text>
           {shown.map(({ kind, window, left }, i) => (
             <Text key={kind}>
               {i === 0 ? null : <Text dimColor>{' · '}</Text>}
@@ -1261,7 +1265,8 @@ export const register: Register = (on, options) => {
               </Text>
             </Text>
           ))}
-        </Text>
+          </Text>
+        </Box>
       )
     }
 
@@ -1272,7 +1277,7 @@ export const register: Register = (on, options) => {
 
     return (
       <Box alignItems="center" gap={1}>
-        {modes === '' ? null : <Text>{modes}</Text>}
+        {beneath}
         {shown.map(({ kind, window, left }) => {
           const isOver = isOverPace(kind, window, at, held)
 
@@ -1292,7 +1297,8 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // Another mod's band beneath this one keeps its rows; this one goes under them.
     const beneath = await next(e)
-    const cards = e.props.hasSurvey || !(await read($, isOpen)) ? undefined : await drawCards($, e, work)
+    // Nothing to draw while a survey holds the band or the person has collapsed it.
+    const cards = e.props.hasSurvey || e.props.isCollapsed || !(await read($, isOpen)) ? undefined : await drawCards($, e, work)
     if (cards === undefined) return beneath
 
     const { Box } = $.ui.resolve(e)

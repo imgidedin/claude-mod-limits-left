@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { NO_SPEND, calibrate, details, forecast, lasting, fraction, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendCost, spendTurn, takePeers, turnPoint, usedIn, weekStart, workHours } from './register'
+import type { Spend } from '../types'
 
 const MINUTE = 60_000
 const EMPTY = { type: 'Box' } as const
@@ -11,6 +12,7 @@ const isBlank = (tree: { type: string; children?: unknown[] }) => tree.type === 
 const START = Date.parse('2026-10-08T12:00:00Z')
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 10,
   bodyColumns: 100,
@@ -83,7 +85,7 @@ test('the table says the pace is fine with a check and nothing to read', async (
     mock.store(on, { windows: { five_hour: { samples, resetsAt: new Date(at + resetMinutes * MINUTE).toISOString() } } })
     mock.clock(on, { now: at })
     on('session.start', (_, e) => e)
-    on('command.register', () => ({ value: undefined }))
+    on('command.register', () => ({ value: { command: 'limits' } }))
     on('ui.render', () => EMPTY)
     await $.session.start({ source: 'startup', cwd: '/tmp' } as never)
     await $.command.run({ command: 'limits', args: '' } as never)
@@ -109,7 +111,7 @@ test('the table says when the window runs out', async ($, on) => {
   mock.store(on, { windows: { five_hour: { samples, resetsAt: new Date(at + 240 * MINUTE).toISOString() } } })
   mock.clock(on, { now: at })
   on('session.start', (_, e) => e)
-  on('command.register', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'limits' } }))
   on('ui.render', () => EMPTY)
   await $.session.start({ source: 'startup', cwd: '/tmp' } as never)
   await $.command.run({ command: 'limits', args: '' } as never)
@@ -128,7 +130,7 @@ test('a narrow band leaves out the tokens and the dollars and keeps the points',
   })
   mock.clock(on, { now: at })
   on('session.start', (_, e) => e)
-  on('command.register', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'limits' } }))
   on('ui.render', () => EMPTY)
   await $.session.start({ source: 'startup', cwd: '/tmp' } as never)
   await $.command.run({ command: 'limits', args: '' } as never)
@@ -194,11 +196,12 @@ for (const surface of ['terminal', 'desktop'] as const) {
     ])
 
     const footer = await $.ui.mount({ plugin: 'limits-left', surface, component: 'SessionMode', props: { modes: ['focus'] } })
+    // What the engine and the mods beneath draw in the footer, the mode labels among it, stays.
+    expect(await footer.keepsBeneath()).toBe(true)
 
     if (surface === 'terminal') {
       // No icons: the 5-hour window first, red as it is over its pace, the weekly one plain.
       const drawn = JSON.stringify(await footer.drawn())
-      expect(drawn).toContain('focus  ')
       expect(drawn).toMatch(/"color":"error"[^}]*\},"children":\["60%"\]/)
       expect(drawn).toContain('"children":["91%"]')
       expect(drawn).not.toMatch(/[◷▦⚠🛑]/u)
@@ -509,7 +512,7 @@ test('a session that makes no call takes up what another put in the store within
   })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('session.start', (_, e) => e)
-  on('command.register', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'limits' } }))
   await $.session.start({ source: 'startup', cwd: '/tmp' } as never)
 
   const footer = await $.ui.mount({ plugin: 'limits-left', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
@@ -530,7 +533,7 @@ test('the footer counts the turns past half of the point the reading is in', asy
     spend: { total: 1600, events: [], marks: { seven_day: 1000 }, perPoint: { seven_day: 1000 } },
   })
   on('session.start', (_, e) => e)
-  on('command.register', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'limits' } }))
   await $.session.start({ source: 'startup', cwd: '/tmp' } as never)
 
   const footer = await $.ui.mount({ plugin: 'limits-left', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
@@ -576,11 +579,11 @@ test('syncs with the server named in the options, as one machine', { options: { 
     spend: { total: 1000, own: 1000, events: [], marks: { seven_day: 0 }, perPoint: { seven_day: 2000 } },
   })
   on('session.start', (_, e) => e)
-  on('command.register', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'limits' } }))
   const sent: { url: string; auth?: string; body: { device: string; own: number } }[] = []
   let workOwn = 9000
   on('http.fetch', (_, e) => {
-    sent.push({ url: e.url, auth: e.init?.headers?.authorization, body: JSON.parse(e.init?.body ?? '{}') })
+    sent.push({ url: e.url, auth: e.init?.headers?.authorization, body: JSON.parse(typeof e.init?.body === 'string' ? e.init.body : '{}') })
     const work = { own: workOwn, events: [], windows: { seven_day: { samples: [{ t: clock.now(), used: 71 }] } } }
 
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ devices: { home: sent.at(-1)?.body, work } }) } }
@@ -615,11 +618,13 @@ test('the working day is today once it began, cut at now, and yesterday before i
 
   const midday = ranges(at(13, 20), work)
   expect(midday.map(r => r.label)).toEqual(['15m', '30m', '1h', '8h–18h', '24h'])
-  expect(midday[3]).toMatchObject({ title: 'Hoje, 8h–18h', from: at(8), to: at(13, 20) })
-  expect(midday[4]).toMatchObject({ title: 'Últimas 24 horas', from: at(13, 20) - 24 * 60 * MINUTE })
+  // The rows are named by their short labels alone.
+  expect(midday.map(r => r.title)).toEqual(['15m', '30m', '1h', '8h–18h', '24h'])
+  expect(midday[3]).toMatchObject({ from: at(8), to: at(13, 20) })
+  expect(midday[4]).toMatchObject({ from: at(13, 20) - 24 * 60 * MINUTE })
 
-  expect(ranges(at(21), work)[3]).toMatchObject({ title: 'Hoje, 8h–18h', from: at(8), to: at(18) })
-  expect(ranges(at(7), work)[3]).toMatchObject({ title: 'Ontem, 8h–18h', from: new Date(2026, 9, 14, 8).getTime(), to: new Date(2026, 9, 14, 18).getTime() })
+  expect(ranges(at(21), work)[3]).toMatchObject({ from: at(8), to: at(18) })
+  expect(ranges(at(7), work)[3]).toMatchObject({ from: new Date(2026, 9, 14, 8).getTime(), to: new Date(2026, 9, 14, 18).getTime() })
   expect(ranges(at(13), { start: 510, end: 1065 })[3]?.label).toBe('8h30–17h45')
 })
 
@@ -725,7 +730,7 @@ test('the weekly point takes what every machine spent over the points the readin
   const at = START + 12 * 60 * MINUTE
   const window = { samples: [{ t: START, used: 60 }, { t: START + 6 * 60 * MINUTE, used: 65 }, { t: at, used: 70 }] }
   // This machine learned a point as 100 from its own turns; home spent most of them.
-  let held = { ...NO_SPEND, perPoint: { seven_day: 100 } }
+  let held: Spend = { ...NO_SPEND, perPoint: { seven_day: 100 } }
   held = spendTurn(held, START + MINUTE, usage(1000))
   held = takePeers(held, { home: { own: 0, events: [{ t: START + 2 * MINUTE, tokens: 9000, weight: 9000 }] } }, 'work', at)
 
@@ -807,7 +812,7 @@ test('the week is learned in points, so a point that weighs less now does not in
 })
 
 test('a turn puts its points on its hour by the weight a point takes now', () => {
-  let held = { ...NO_SPEND, perPoint: { seven_day: 200 } }
+  let held: Spend = { ...NO_SPEND, perPoint: { seven_day: 200 } }
   held = spendTurn(held, START, usage(100))
   held = spendTurn(held, START + MINUTE, usage(300))
   expect(held.hours?.at(-1)?.points).toBe(2)
@@ -837,9 +842,9 @@ test('the week so far is a row of its own, from when the weekly window began', (
   const window = { samples: [{ t: at, used: 30 }], resetsAt: new Date(local(23, 21)).toISOString() }
   const from = weekStart(window)
   expect(from).toBe(local(16, 21))
-  expect(ranges(at, undefined, from).at(-1)).toEqual({ label: 'sem', title: 'Esta semana', from: local(16, 21), to: at })
+  expect(ranges(at, undefined, from).at(-1)).toEqual({ label: '7d', title: '7d', from: local(16, 21), to: at })
   // No reset on record: no week to count.
-  expect(ranges(at, undefined, weekStart({ samples: [] })).some(range => range.label === 'sem')).toBe(false)
+  expect(ranges(at, undefined, weekStart({ samples: [] })).some(range => range.label === '7d')).toBe(false)
 })
 
 test('the week counts every machine\'s hours since it began, tokens and dollars', () => {
@@ -852,11 +857,11 @@ test('the week counts every machine\'s hours since it began, tokens and dollars'
   const home = { own: 0, events: [], hours: [{ t: local(18, 9), weight: 1000, tokens: 1000, usd: 1 }] }
   held = { ...held, peers: { home } }
 
-  expect(details('seven_day', window, at, held, undefined, weekStart(window))).toContain('sem 30% · 3k · $4.00')
+  expect(details('seven_day', window, at, held, undefined, weekStart(window))).toContain('7d 30% · 3k · $4.00')
   // The 5-hour window has no share of a week.
-  expect(details('five_hour', window, at, held, undefined, weekStart(window))).toContain('sem – · 3k · $4.00')
+  expect(details('five_hour', window, at, held, undefined, weekStart(window))).toContain('7d – · 3k · $4.00')
 
   // An hour from before its tokens were kept: at least what is shown.
   const old = { ...held, hours: [...(held.hours ?? []), { t: local(18, 15), weight: 700 }] }
-  expect(details('seven_day', window, at, old, undefined, weekStart(window))).toContain('sem 30% · ≥3k · ≥$4.00')
+  expect(details('seven_day', window, at, old, undefined, weekStart(window))).toContain('7d 30% · ≥3k · ≥$4.00')
 })
