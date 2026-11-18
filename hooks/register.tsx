@@ -770,6 +770,19 @@ const isDrawn = (element: RenderElement): boolean =>
 type Shown = { kind: string; window: LimitWindow; left: number }
 
 // The windows there is a reading of, in KINDS' order, and the time they are read at.
+// Whether a window still has a reading to stand on: none came since it reset, or, with no reset
+// on record, for longer than the window lasts. A plan without the window (the 5-hour one is gone
+// from some) stops sending it, and its last reading would stay up forever as a 0%.
+const WINDOW_MS: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
+export const isCurrent = (kind: string, window: LimitWindow, at: number): boolean => {
+  const last = window.samples.at(-1)
+  if (last === undefined) return false
+  const reset = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt)
+  if (!Number.isNaN(reset)) return reset > at || last.t >= reset
+
+  return at - last.t < (WINDOW_MS[kind] ?? 7 * DAY)
+}
+
 const gather = async ($: EngineInterface): Promise<{ shown: Shown[]; at: number; held: Spend }> => {
   const held = await read($, windows)
   const at = await read($, now)
@@ -778,7 +791,7 @@ const gather = async ($: EngineInterface): Promise<{ shown: Shown[]; at: number;
   // the point it is in, so what is left counts them too, rounded as the app rounds what is used.
   const shown = KINDS.flatMap(kind => {
     const window = held[kind]
-    if (window === undefined || window.samples.length === 0) return []
+    if (window === undefined || window.samples.length === 0 || !isCurrent(kind, window, at)) return []
 
     return [{ kind, window, left: Math.max(0, 100 - Math.round(usedOf(window) + (fraction(spent, kind) ?? 0))) }]
   })

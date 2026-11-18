@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { NO_SPEND, calibrate, details, forecast, lasting, fraction, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendCost, spendTurn, takePeers, turnPoint, usedIn, weekStart, workHours } from './register'
+import { NO_SPEND, calibrate, details, forecast, lasting, fraction, isCurrent, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendCost, spendTurn, takePeers, turnPoint, usedIn, weekStart, workHours } from './register'
 import type { Spend } from '../types'
 
 const MINUTE = 60_000
@@ -864,4 +864,35 @@ test('the week counts every machine\'s hours since it began, tokens and dollars'
   // An hour from before its tokens were kept: at least what is shown.
   const old = { ...held, hours: [...(held.hours ?? []), { t: local(18, 15), weight: 700 }] }
   expect(details('seven_day', window, at, old, undefined, weekStart(window))).toContain('7d 30% · ≥3k · ≥$4.00')
+})
+
+test('a window whose reset passed with no reading since is gone, as on a plan without it', () => {
+  const at = local(18, 9)
+  const old = { samples: [{ t: local(13, 10), used: 0 }], resetsAt: new Date(local(13, 11)).toISOString() }
+  expect(isCurrent('five_hour', old, at)).toBe(false)
+  // Still before its reset, or read again since: shown.
+  expect(isCurrent('five_hour', { ...old, resetsAt: new Date(local(18, 11)).toISOString() }, at)).toBe(true)
+  expect(isCurrent('five_hour', { ...old, samples: [...old.samples, { t: local(18, 8), used: 3 }] }, at)).toBe(true)
+  // No reset on record: as long as the window lasts.
+  expect(isCurrent('five_hour', { samples: [{ t: at - 4 * 60 * MINUTE, used: 1 }] }, at)).toBe(true)
+  expect(isCurrent('five_hour', { samples: [{ t: at - 6 * 60 * MINUTE, used: 1 }] }, at)).toBe(false)
+})
+
+test('the footer and the table leave out a window no longer read', async ($, on) => {
+  const clock = mock.clock(on, { now: START })
+  mock.store(on)
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('ui.render', () => EMPTY)
+  await measure($, [
+    { kind: 'five_hour', percentUsed: 0, resetsAt: new Date(START + 60 * MINUTE).toISOString() },
+    { kind: 'seven_day', percentUsed: 30, resetsAt: new Date(START + 3 * 24 * 60 * MINUTE).toISOString() },
+  ])
+  // The 5-hour window stops coming; the weekly one keeps being read.
+  await clock.advance(2 * 60 * MINUTE)
+  await measure($, [{ kind: 'seven_day', percentUsed: 31, resetsAt: new Date(START + 3 * 24 * 60 * MINUTE).toISOString() }])
+
+  const footer = await $.ui.mount({ plugin: 'limits-left', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+  const drawn = JSON.stringify(await footer.drawn())
+  expect(drawn).toContain('"children":["69%"]')
+  expect(drawn).not.toContain('"children":["100%"]')
 })
