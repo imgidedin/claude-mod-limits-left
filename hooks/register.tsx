@@ -353,6 +353,29 @@ export const profile = (held: Spend, at: number): Profile | undefined => {
   return { weekday: add('weekday'), weekend: add('weekend') }
 }
 
+// The week learned, held to what the weekly window's reading says was spent since it began: the
+// learned week keeps its shape (which hours, which days) and takes its size from the reading.
+// Hours can overstate the person: a machine whose store was lost comes back under a new name
+// while its old one still counts, and the first hours after carry points weighed before a point
+// was known. Left as learned until the week is half a day old and four points in.
+const ANCHOR_MS = 12 * HOUR
+const ANCHOR_POINTS = 4
+
+export const anchoredProfile = (week: Profile, window: LimitWindow, at: number): Profile => {
+  const began = weekStart(window)
+  const used = window.samples.at(-1)?.used
+  if (began === undefined || used === undefined || used < ANCHOR_POINTS || at - began < ANCHOR_MS) return week
+  let learned = 0
+  for (let t = hourOf(began); t < at; t += HOUR) {
+    const share = (Math.min(at, t + HOUR) - Math.max(began, t)) / HOUR
+    learned += share * ((isWeekend(t) ? week.weekend : week.weekday)[new Date(t).getHours()] ?? 0)
+  }
+  if (learned <= 0) return week
+  const scale = used / learned
+
+  return { weekday: week.weekday.map(v => v * scale), weekend: week.weekend.map(v => v * scale) }
+}
+
 // When the weekly window runs out, walking hour by hour from now to its reset: the pace of the
 // last hour carries the hour now and fades over the next few, and the person's week does the
 // rest. Undefined where it cannot say: no week learned yet, or no known weight of a point.
@@ -361,8 +384,9 @@ const LASTS_HORIZON = 28 * DAY
 
 export const runsOutAt = (kind: string, window: LimitWindow, at: number, held: Spend, isPastReset = false): { at: number } | 'never' | undefined => {
   const perPoint = held.perPoint[kind]
-  const week = profile(held, at)
-  if (perPoint === undefined || week === undefined) return undefined
+  const learned = profile(held, at)
+  if (perPoint === undefined || learned === undefined) return undefined
+  const week = anchoredProfile(learned, window, at)
 
   // In points: the week learned is, and the last hour is read by the point's weight now.
   let leftPoints = Math.max(0, left(window) - (fraction(held, kind) ?? 0))

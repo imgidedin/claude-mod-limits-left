@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { NO_SPEND, calibrate, details, forecast, lasting, fraction, isCurrent, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendCost, spendTurn, takePeers, turnPoint, usedIn, weekStart, workHours } from './register'
+import { NO_SPEND, anchoredProfile, calibrate, details, forecast, lasting, fraction, isCurrent, isOverPace, mergeWindows, profile, ranges, record, runsOutAt, spendCost, spendTurn, takePeers, turnPoint, usedIn, weekStart, workHours } from './register'
 import type { Spend } from '../types'
 
 const MINUTE = 60_000
@@ -713,14 +713,15 @@ test('the weekly forecast walks the person\'s week instead of using every hour o
   const held = { ...NO_SPEND, hours: workWeek(19, 20, 0.5), pointsSince: local(11, 23), perPoint: { seven_day: 100 } }
   // 10 points left, a point takes 100: 1000 of weight, about 412 a working day as the week is
   // learned so far, so Tuesday and Wednesday leave 175, three hours and 49 minutes of Thursday.
-  const window = { samples: [{ t: at, used: 90 }], resetsAt: new Date(local(24, 20)).toISOString() }
+  // The week began this morning, too lately for its reading to size the week learned.
+  const window = { samples: [{ t: at, used: 90 }], resetsAt: new Date(local(26, 10)).toISOString() }
 
   expect(runsOutAt('seven_day', window, at, held)).toEqual({ at: local(22, 12) + 49 * MINUTE })
   expect(forecast('seven_day', window, at, held)).toBe('esgota em ~2d16h')
   expect(isOverPace('seven_day', window, at, held)).toBe(true)
 
-  // With the reset on Wednesday night it lasts.
-  const sooner = { ...window, resetsAt: new Date(local(21, 23)).toISOString() }
+  // With half the window left it lasts to the reset.
+  const sooner = { ...window, samples: [{ t: at, used: 50 }] }
   expect(runsOutAt('seven_day', sooner, at, held)).toBe('never')
   expect(forecast('seven_day', sooner, at, held)).toBe('✓')
   expect(isOverPace('seven_day', sooner, at, held)).toBe(false)
@@ -793,10 +794,11 @@ test('beside the check, how long what is left would last at this pace', () => {
   expect(forecast('five_hour', slow, at)).toBe('✓')
   expect(lasting('five_hour', slow, at)).toBe('dura ~8h00')
 
-  // The weekly window walks the person's week past the reset to say it: Thursday at 12h49.
-  const week = { samples: [{ t: local(19, 20), used: 90 }], resetsAt: new Date(local(21, 23)).toISOString() }
+  // The weekly window walks the person's week past the reset to say it: 50 points at 4.125 a
+  // working day and 2.025 a weekend day last until Tuesday 3 November at 10h28.
+  const week = { samples: [{ t: local(19, 20), used: 50 }], resetsAt: new Date(local(26, 10)).toISOString() }
   const held = { ...NO_SPEND, hours: workWeek(19, 20, 0.5), pointsSince: local(11, 23), perPoint: { seven_day: 100 } }
-  expect(lasting('seven_day', week, local(19, 20), held)).toBe('dura ~2d16h')
+  expect(lasting('seven_day', week, local(19, 20), held)).toBe('dura ~14d14h')
 })
 
 test('the week is learned in points, so a point that weighs less now does not inflate it', () => {
@@ -895,4 +897,17 @@ test('the footer and the table leave out a window no longer read', async ($, on)
   const drawn = JSON.stringify(await footer.drawn())
   expect(drawn).toContain('"children":["69%"]')
   expect(drawn).not.toContain('"children":["100%"]')
+})
+
+test('the week learned takes its size from what the reading says the week spent', () => {
+  const at = local(19, 20)
+  const week = profile({ ...NO_SPEND, hours: workWeek(19, 20, 0.5), pointsSince: local(11, 23) }, at)
+  if (week === undefined) throw new Error('no week learned')
+  // The week began at midnight: Monday's 9 working hours learned 4.125 points, the reading says 12.
+  const window = { samples: [{ t: at, used: 12 }], resetsAt: new Date(local(26, 0)).toISOString() }
+  expect(near(anchoredProfile(week, window, at).weekday[10])).toBe(near(1.3333))
+
+  // Under four points, or under half a day into the week: as learned.
+  expect(anchoredProfile(week, { ...window, samples: [{ t: at, used: 3 }] }, at)).toEqual(week)
+  expect(anchoredProfile(week, { ...window, resetsAt: new Date(local(26, 10)).toISOString() }, at)).toEqual(week)
 })
